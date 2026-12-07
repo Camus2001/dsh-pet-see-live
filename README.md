@@ -8,6 +8,8 @@
 
 前置：桌面版 DSH，且已装 `dsh-pet` 与 `dsh-see-now`（本插件依赖它们）。
 
+> dsh-pet在0.4.10（含）版本后新增purpose声明，而dsh-ntr会把purpose当成辅助调用拒绝，因此若想使用acp会话请保持dsh-pet在0.4.9或更低版本，或者将dsh-ntr换成dsh-llm-acp插件，或者修改dsh-ntr的purpose判断，或者删掉dsh-pet的purpose标记。api对话不受影响。
+
 **听音依赖（Windows）**：see-now 的采集脚本需要 `numpy` 与 `pyaudiowpatch`，用 `~/.dsh/see-window.json` 里配置的 Python 解释器安装：
 
 ```bash
