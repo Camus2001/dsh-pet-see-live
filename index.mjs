@@ -318,6 +318,24 @@ function petBaseOf(ctx, webServer) {
 }
 
 /**
+ * 宿主 web 现在默认要求认证；插件进程没有浏览器的 cookie，打 pet 路由的请求统一走这里：
+ * 先换 cookie，401 再强换一次。取 cookie 的办法由宿主侧的 petAuthCookie 注入。
+ */
+let petAuthCookie = async () => "";
+async function petFetch(url, init = {}) {
+  const cookieOf = petAuthCookie;
+  let cookie = "";
+  try { cookie = await cookieOf(false); } catch { /* 拿不到就先裸试 */ }
+  const headers = cookie ? { ...(init.headers || {}), cookie } : (init.headers || {});
+  let r = await fetch(url, { ...init, headers });
+  if (r.status === 401) {
+    try { cookie = await cookieOf(true); } catch { cookie = ""; }
+    if (cookie) r = await fetch(url, { ...init, headers: { ...(init.headers || {}), cookie } });
+  }
+  return r;
+}
+
+/**
  * 轻量探活：只打 /config/meta（返回几个路径字符串，不读全量配置），1s 超时。
  * 不再让心跳触发 dsh-pet 读盘 + 合并多层配置 + 解析 JSON；超时从 3s 降到 1s，
  * pet 假死最多卡 1s，不会长时间占住 tick 的出图关键路径。
@@ -329,7 +347,7 @@ async function probePet(ctx, webServer) {
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), 1000);
     let r;
-    try { r = await fetch(`${base}/config/meta`, { signal: ctrl.signal }); }
+    try { r = await petFetch(`${base}/config/meta`, { signal: ctrl.signal }); }
     finally { clearTimeout(t); }
     return { up: r.ok, base };
   } catch { return { up: false, base: null }; }
@@ -342,7 +360,7 @@ async function readPetCatalog(base) {
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), 3000);
     let r;
-    try { r = await fetch(`${base}/config`, { signal: ctrl.signal }); }
+    try { r = await petFetch(`${base}/config`, { signal: ctrl.signal }); }
     finally { clearTimeout(t); }
     if (!r.ok) return null;
     return petCatalogOf(await r.json());
@@ -381,7 +399,7 @@ function installSettingsApi(ctx, focus, onWebServer, onConnection, host) {
       onWebServer(scoped.webServer);   // 捕获 DSH 注入的 webServer，供探活读取端口
       scoped.effect(() => scoped.webServer.register({
         kind: 'prefix', path: API_PREFIX, auth: 'required',
-        handler: (req, res) => { void handleSettingsRequest(req, res, focus, host); },
+        handler: (req, res, peer) => { void handleSettingsRequest(req, res, focus, host, peer); },
       }, 'dsh-pet-see-live: settings routes'));
     });
   } catch (e) {
@@ -395,7 +413,7 @@ function installSettingsApi(ctx, focus, onWebServer, onConnection, host) {
   }
 }
 
-async function handleSettingsRequest(req, res, focus, host) {
+async function handleSettingsRequest(req, res, focus, host, peer) {
   const send = (status, obj) => {
     try {
       res.statusCode = status;
@@ -406,7 +424,7 @@ async function handleSettingsRequest(req, res, focus, host) {
   try {
     // 宿主门禁：不依赖较新宿主才执行的 auth:'required'，自己问 DSH 这个请求能不能放行。
     // origin 检查保留作纵深防御，但不能替代它（无 origin 的请求会绕过 origin 检查）。
-    const rejection = hostAccessRejection(host?.getConnection?.(), req);
+    const rejection = peer ? undefined : hostAccessRejection(host?.getConnection?.(), req);
     if (rejection) {
       send(rejection, { ok: false, reason: 'forbidden' });
       return;
@@ -608,7 +626,7 @@ async function postImage(base, sheet, externalSignal, ffmpegPath, target) {
     else externalSignal.addEventListener('abort', onAbort, { once: true });
   }
   try {
-    const r = await fetch(`${base}/chat?pet=${encodeURIComponent(petId)}&surface=${surface}`, {
+    const r = await petFetch(`${base}/chat?pet=${encodeURIComponent(petId)}&surface=${surface}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
       body: payload,
@@ -819,15 +837,50 @@ export async function apply(ctx) {
     return `${scheme}//127.0.0.1:${port}`;
   }
 
+  // 宿主 0.2.2-rc.2 起（含 0.3.x）移除了 connection.authenticatedUrl；带 token 的登录地址改为从
+  // webserver/entry-url 收集。事件与 emit 都必须在注入了 webServer 的作用域里做，
+  // 顶层 ctx 访问 ctx.webServer 会抛 "cannot get property ... without inject"。
+  let loginEntry = "";
+  let collectEntryUrls = null;
+  try {
+    ctx.inject(['webServer'], (scoped) => {
+      scoped.on('webserver/entry-url', (baseUrl, entries) => {
+        for (const e of entries || []) {
+          if (typeof e?.url === 'string' && e.url.includes('token=')) {
+            loginEntry = e.url;
+          }
+        }
+      });
+      collectEntryUrls = (base) => {
+        const entries = [];
+        scoped.emit(scoped.webServer, 'webserver/entry-url', base, entries);
+        return entries;
+      };
+    });
+  } catch { /* 老宿主：没有这个事件 */ }
+  function launchLoginUrl(base) {
+    if (loginEntry) return loginEntry;
+    if (!collectEntryUrls) return '';
+    let entries = [];
+    try { entries = collectEntryUrls(base) || []; } catch { return ''; }
+    const hit = (entries || []).find((e) => typeof e?.url === 'string' && e.url.includes('token='));
+    if (hit) loginEntry = hit.url;
+    return hit?.url || '';
+  }
+
   /** 用 DSH 的 launch token 走一次 /connect，拿到能调 /acp 的 API cookie。 */
   async function acpCookie(force = false) {
-    if (!connection || typeof connection.authenticatedUrl !== 'function') {
-      throw new Error('connection.authenticatedUrl unavailable');
-    }
     if (!force && acpAuth && Date.now() - acpAuth.at < ACP_AUTH_TTL_MS) return acpAuth.cookie;
     const base = acpBase();
     if (!base) throw new Error('webServer port unavailable');
-    const url = connection.authenticatedUrl(`${base}/connect`);
+    const login = launchLoginUrl(base);
+    const token = login ? new URL(login).searchParams.get('token') : '';
+    let url = token ? `${base}/connect?token=${encodeURIComponent(token)}` : '';
+    // 0.2.2-rc.2 之前的宿主没有 webserver/entry-url：回落到它自己的 authenticatedUrl。
+    if (!url && typeof connection?.authenticatedUrl === 'function') {
+      try { url = connection.authenticatedUrl(`${base}/connect`) || ''; } catch { url = ''; }
+    }
+    if (!url) throw new Error('launch token unavailable');
     const r = await fetch(url, { redirect: 'manual' });
     const lines = typeof r.headers.getSetCookie === 'function' ? r.headers.getSetCookie() : [];
     const raw = lines.length > 0 ? lines.join('\n') : (r.headers.get('set-cookie') || '');
@@ -836,6 +889,10 @@ export async function apply(ctx) {
     acpAuth = { cookie: hit[0], at: Date.now() };
     return acpAuth.cookie;
   }
+
+  // pet 的 HTTP 路由和 /acp 共用同一套宿主登录：把取 cookie 的办法借给模块级 petFetch。
+  petAuthCookie = (force) => acpCookie(force);
+  void petAuthCookie().catch(() => {});
 
   /** 调 dsh-ntr 的 /acp/<method>，返回 result.value；失败抛出带原因的 Error。 */
   async function acpRpc(method, payload, signal) {

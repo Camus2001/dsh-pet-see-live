@@ -1,0 +1,47 @@
+name: Publish to npm
+
+# 推 v* 标签即发布；凭据由 npm 的 Trusted Publisher（OIDC）在本 workflow 内一次性换取，
+# 仓库和本机都不存任何 npm token。前提：在 npmjs.com 的包设置里登记过
+#   GitHub Actions / Camus2001 / dsh-pet-see-live / publish.yml / allow npm publish
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # 换取 OIDC 凭据，必需
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24            # 自带 npm ≥ 11.5.1，OIDC 发布的最低要求
+          registry-url: https://registry.npmjs.org
+
+      - name: Check npm version supports trusted publishing
+        run: |
+          npm --version
+          node -e "const v=require('child_process').execSync('npm --version').toString().trim().split('.').map(Number);if(v[0]<11||(v[0]===11&&v[1]<5)){console.error('npm '+v.join('.')+' too old, need >= 11.5.1');process.exit(1)}"
+
+      - name: Check tag matches package.json
+        run: |
+          node -e "
+          const pkg = require('./package.json');
+          const tag = (process.env.GITHUB_REF_NAME || '').replace(/^v/, '');
+          if (!tag) { console.error('not running on a tag'); process.exit(1); }
+          if (pkg.version !== tag) {
+            console.error('tag v' + tag + ' does not match package.json version ' + pkg.version);
+            process.exit(1);
+          }
+          console.log('publishing ' + pkg.name + '@' + pkg.version);
+          "
+
+      # 不传 NODE_AUTH_TOKEN：npm 检测到 OIDC 环境会优先使用，传了反而会退回长期 token 路径
+      - name: Publish
+        run: npm publish --access public
