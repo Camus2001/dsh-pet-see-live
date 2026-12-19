@@ -1,7 +1,7 @@
 /**
  * dsh-pet-see-live — 设置页
  *
- * 分区包含：听音、聚焦暂停、每只宠物的看图开关/风格、ACP 会话重置。
+ * 分区包含：听音、聚焦暂停、每只宠物的看图开关/风格、ACP 会话超限处理。
  * 宠物顺序与 dsh-pet 设置页一致；ACP 宠物同一时间只能启用一只。
  * 数据来自同源 /api/pet-see-live/*。
  */
@@ -40,12 +40,24 @@ window.__ModuleLoader__.load({
       acpLocked: '另一只 ACP 宠物已启用，先关闭它。',
       acpNote: 'ACP 宠物同一时间只能启用一只。',
       displayNone: '宠物当前 display=none，不会显示，也不会发图。',
-      sessionReset: 'pet 会话记忆超限自动重置',
-      sessionResetHint: '仅适用于dsh-ntr的acp会话。开启后，pet 的acp会话上下文超过阈值将会清空，人设与设置不受影响。使用api时本设置不起作用。',
-      sessionResetThreshold: '重置阈值',
+      sessionReset: 'pet 会话记忆超限处理',
+      sessionResetBadge: 'ACP 会话专属',
+      sessionResetHint: '仅适用于 dsh-ntr 的 ACP 会话（API 宠物不受影响）。开启后，pet 的 ACP 会话上下文达到阈值时按下面选择的动作处理：删除会话并清空记忆，或向会话发送压缩指令；人设与设置不受影响。',
+      sessionResetThreshold: '上限阈值',
+      sessionResetActionLabel: '到达上限时',
+      sessionResetActionDelete: '删除会话',
+      sessionResetActionCompact: '压缩会话',
+      sessionResetOffSummary: '已关闭（点击展开设置）',
+      sessionResetOnSummaryDelete: '已开启 · 到上限删除会话',
+      sessionResetOnSummaryCompact: '已开启 · 到上限压缩会话',
       clearAcp: '清空 ACP 会话',
       clearAcpHint: '关闭并删除共享的 dsh-pet ACP 会话；API 宠物不受影响。',
       confirmClear: '清空后 pet 的 ACP 对话上下文会丢失，确定继续？',
+      compactAcp: '压缩 ACP 会话',
+      confirmCompact: '将向当前 ACP 会话发送压缩指令（由 CLI 自己生成摘要），压缩期间会暂停喂图。继续？',
+      compacting: '发送压缩指令中…',
+      compacted: '已发送压缩指令',
+      compactUnsupportedHint: '未识别/不支持压缩的 CLI（默认跳过、不会自动删除会话，除非其 ACP 命令清单自己声明了 compact/compress/summarize）：Pi、Qoder、Kimi Code、GitHub Copilot、Cursor、Goose、Devin、Kilo 等。',
       clearing: '清空中…',
       cleared: '已清空',
       save: '保存',
@@ -62,6 +74,7 @@ window.__ModuleLoader__.load({
       listenEnabled: j.listenEnabled === true,
       pauseOnFocus: j.pauseOnFocus !== false,
       sessionResetEnabled: j.sessionResetEnabled === true,
+      sessionResetAction: j.sessionResetAction === 'compact' ? 'compact' : 'delete',
       sessionResetThreshold: Number(j.sessionResetThreshold) || 200000,
       pets: Array.isArray(j.pets) ? j.pets.map(p => ({
         id: String(p.id || ''),
@@ -94,6 +107,8 @@ window.__ModuleLoader__.load({
       const [err, setErr] = useState('');
       const [state, setState] = useState('');
       const [clearing, setClearing] = useState(false);
+      const [compacting, setCompacting] = useState(false);
+      const [resetOpen, setResetOpen] = useState(false);
 
       const load = useCallback(() => {
         setState(t('loading'));
@@ -146,6 +161,7 @@ window.__ModuleLoader__.load({
           listenEnabled: values.listenEnabled === true,
           pauseOnFocus: values.pauseOnFocus !== false,
           sessionResetEnabled: values.sessionResetEnabled === true,
+          sessionResetAction: values.sessionResetAction === 'compact' ? 'compact' : 'delete',
           sessionResetThreshold: Number(values.sessionResetThreshold) || 200000,
           pets: drafts,
         };
@@ -181,6 +197,23 @@ window.__ModuleLoader__.load({
           })
           .catch(() => setErr(t('failed')))
           .finally(() => setClearing(false));
+      };
+
+      const compactAcp = () => {
+        if (!window.confirm(t('confirmCompact'))) return;
+        setCompacting(true);
+        setErr('');
+        fetch(`${API}/compact-acp`, { method: 'POST' })
+          .then(r => r.json())
+          .then(j => {
+            if (j && j.ok) {
+              setState(`${t('compacted')}${j.command ? ` (${j.command})` : ''}`);
+            } else {
+              setErr((j && j.reason) || t('failed'));
+            }
+          })
+          .catch(() => setErr(t('failed')))
+          .finally(() => setCompacting(false));
       };
 
       if (values === null) {
@@ -299,34 +332,97 @@ window.__ModuleLoader__.load({
             }),
         ),
 
-        h(Row, { title: t('sessionReset'), hint: t('sessionResetHint') },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' } },
-            h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 8 } },
-              h('input', {
-                type: 'checkbox',
-                checked: values.sessionResetEnabled === true,
-                onChange: e => updateValue({ sessionResetEnabled: e.target.checked }),
-              }),
-              h('span', null, values.sessionResetEnabled === true ? '开启' : '关闭'),
-            ),
-            h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 8 } },
-              h('span', { style: { opacity: 0.75, fontSize: 13 } }, t('sessionResetThreshold')),
-              h('select', {
-                value: String(values.sessionResetThreshold || 200000),
-                disabled: values.sessionResetEnabled !== true,
-                onChange: e => updateValue({ sessionResetThreshold: Number(e.target.value) }),
-                style: { padding: '4px 8px' },
-              }, [['64k', 65536], ['128k', 131072], ['200k', 200000], ['256k', 262144], ['300k', 300000]].map(([label, n]) =>
-                h('option', { key: n, value: String(n) }, `${label} tokens`)
-              )),
-            ),
-            h('button', {
-              onClick: clearAcp,
-              disabled: clearing,
-              style: { padding: '4px 10px' },
-            }, clearing ? t('clearing') : t('clearAcp')),
+        h('div', { style: { marginBottom: 20 } },
+          h('button', {
+            type: 'button',
+            onClick: () => setResetOpen(v => !v),
+            style: {
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 8,
+              padding: 0,
+              border: 'none',
+              background: 'none',
+              color: 'inherit',
+              font: 'inherit',
+              cursor: 'pointer',
+            },
+          },
+            h('span', { style: { fontSize: 12, opacity: 0.7 } }, resetOpen ? '▾' : '▸'),
+            h('span', { style: { fontWeight: 600 } }, t('sessionReset')),
+            h('span', {
+              style: {
+                fontSize: 11,
+                padding: '1px 6px',
+                borderRadius: 999,
+                color: '#fff',
+                background: '#4a6cf7',
+              },
+            }, t('sessionResetBadge')),
           ),
-          h('div', { style: { fontSize: 11, opacity: 0.6, marginTop: 6 } }, t('clearAcpHint')),
+          !resetOpen
+            ? h('div', { style: { fontSize: 12, opacity: 0.6, marginTop: 4, marginLeft: 18 } },
+              values.sessionResetEnabled !== true
+                ? t('sessionResetOffSummary')
+                : `${t(values.sessionResetAction === 'compact' ? 'sessionResetOnSummaryCompact' : 'sessionResetOnSummaryDelete')} · ${values.sessionResetThreshold || 200000} tokens`)
+            : h('div', {
+              style: {
+                marginTop: 8,
+                marginLeft: 18,
+                padding: '10px 12px',
+                border: '1px solid rgba(127,127,127,0.25)',
+                borderRadius: 6,
+              },
+            },
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' } },
+                h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 8 } },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: values.sessionResetEnabled === true,
+                    onChange: e => updateValue({ sessionResetEnabled: e.target.checked }),
+                  }),
+                  h('span', null, values.sessionResetEnabled === true ? '开启' : '关闭'),
+                ),
+                h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 8 } },
+                  h('span', { style: { opacity: 0.75, fontSize: 13 } }, t('sessionResetThreshold')),
+                  h('select', {
+                    value: String(values.sessionResetThreshold || 200000),
+                    disabled: values.sessionResetEnabled !== true,
+                    onChange: e => updateValue({ sessionResetThreshold: Number(e.target.value) }),
+                    style: { padding: '4px 8px' },
+                  }, [['64k', 65536], ['128k', 131072], ['200k', 200000], ['256k', 262144], ['300k', 300000]].map(([label, n]) =>
+                    h('option', { key: n, value: String(n) }, `${label} tokens`)
+                  )),
+                ),
+                h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 8 } },
+                  h('span', { style: { opacity: 0.75, fontSize: 13 } }, t('sessionResetActionLabel')),
+                  h('select', {
+                    value: values.sessionResetAction === 'compact' ? 'compact' : 'delete',
+                    disabled: values.sessionResetEnabled !== true,
+                    onChange: e => updateValue({ sessionResetAction: e.target.value === 'compact' ? 'compact' : 'delete' }),
+                    style: { padding: '4px 8px' },
+                  },
+                    h('option', { value: 'delete' }, t('sessionResetActionDelete')),
+                    h('option', { value: 'compact' }, t('sessionResetActionCompact')),
+                  ),
+                ),
+              ),
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginTop: 10 } },
+                h('button', {
+                  onClick: clearAcp,
+                  disabled: clearing,
+                  style: { padding: '4px 10px' },
+                }, clearing ? t('clearing') : t('clearAcp')),
+                h('button', {
+                  onClick: compactAcp,
+                  disabled: compacting,
+                  style: { padding: '4px 10px' },
+                }, compacting ? t('compacting') : t('compactAcp')),
+              ),
+              h('div', { style: { fontSize: 11, opacity: 0.6, marginTop: 6 } }, t('clearAcpHint')),
+              h('div', { style: { fontSize: 11, opacity: 0.6, marginTop: 4 } }, t('compactUnsupportedHint')),
+              h('div', { style: { fontSize: 12, opacity: 0.65, marginTop: 8, lineHeight: 1.5 } }, t('sessionResetHint')),
+            ),
         ),
 
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 12 } },

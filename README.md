@@ -39,9 +39,13 @@ node scripts/install-dev.mjs
 - **DSH 聚焦就暂停**：当 DSH 主窗口处于系统前台时，自动暂停抓屏与听音（并取消在途的点评请求），焦点离开后恢复。桌宠窗口不算聚焦，点它不会暂停。由 DSH 窗口的 focus / blur 事件判定（跨平台，不再起进程探测前台窗口）；DSH 界面没打开时不会暂停。默认开启，可在设置页关掉。
 - **图片超限自动转 JPEG**：桌宠对 `attachment` 的 base64 有 900000 字符上限；超过时用 ffmpeg 转成 JPEG 再发，仍放不下就跳过这一张（记 `SKIP` 日志），不会把请求打成失败、也不会误触发退避。
 - **速率保护**：串行发送 + 429 指数退避，不会刷屏；`generate-error`（模型侧报错 / 生成取消）照常退避。
-- **会话过大自动重置（可选）**：pet 的 `/chat` 走 ACP 时会复用 dsh-ntr 的 `dsh-pet` 长期会话，上下文会越积越大。开启后，插件在每次发图前通过 dsh-ntr 的 `/acp` 读取该会话的 `usage.used`，超过阈值就先关闭并重建会话，避免单次请求涨到几十万 token。CodeBuddy 会把关闭的会话保存在 `~/.codebuddy/projects/<project>/<sessionId>.jsonl` 并在下一次 prompt 重新加载，所以插件会直接删除这份 transcript 来真正清空上下文；新会话第一条点评可能空一次，插件会自动重试。重置会清空 pet 的 ACP 对话上下文（包括你刚和它聊的内容），人设与设置不受影响。dsh-ntr 不在或接口不可用时自动跳过。
+- **会话过大自动处理（可选，ACP 专属）**：pet 的 `/chat` 走 ACP 时会复用 dsh-ntr 的 `dsh-pet` 长期会话，上下文会越积越大。开启后，插件在每次发图前通过 dsh-ntr 的 `/acp` 读取该会话的 `usage.used`，超过阈值时按「到达上限时」的设置处理：
+  - **删除会话**（默认）：关闭并删除共享的 `dsh-pet` 会话。CodeBuddy 会把关闭的会话保存在 `~/.codebuddy/projects/<project>/<sessionId>.jsonl` 并在下一次 prompt 重新加载，所以插件会直接删除这份 transcript 来真正清空上下文；新会话第一条点评可能空一次，插件会自动重试。重置会清空 pet 的 ACP 对话上下文（包括你刚和它聊的内容），人设与设置不受影响。
+  - **压缩会话**：识别当前 ACP 会话的 agent 与模型，向该会话发送对应的压缩斜杠命令（优先用 agent 通过 ACP `availableCommands` 声明的 `compact`/`compress`/`summarize`，否则按内置映射兜底：CodeBuddy / Claude Code / Codex / OpenCode → `/compact`，Gemini CLI / Qwen Code → `/compress`）。压缩指令发出后暂停喂图，等会话不再 running 且 `usage.used` 回落（最多等 3 分钟），避免与压缩 turn 并发导致 pet 超时报错或回落；压缩后的第一轮空回复也会自动重试一次。
+  - **不支持的 CLI**：如果 `availableCommands` 没有压缩命令、agentId 也不在内置映射里，只记日志并跳过（默认按不支持处理，不自动删除会话）。未识别/未验证的 CLI 包括 Pi、Qoder、Kimi Code、GitHub Copilot、Cursor、Goose、Devin、Kilo 等。
+  - dsh-ntr 不在或接口不可用时自动跳过。
 - **按宠物区分看图**：设置页按 dsh-pet 的宠物顺序逐只列出；默认全部关闭。API 宠物可多只同时启用；ACP 宠物同一时间只能启用一只，其他 ACP 开关置灰。每只宠物的人设自动读取 dsh-pet 的 `whisperPrompt`（实例 > 条目 > dsh-pet 内置默认），风格/篇幅可单独填写，留空用默认句。
-- **手动清空 ACP 会话**：重置阈值旁有“清空 ACP 会话”按钮，随时关闭并删除共享的 `dsh-pet` 会话。ACP 宠物切换时不会自动清空，只提示可能串味，由用户决定是否清空。
+- **手动清空 / 压缩 ACP 会话**：阈值旁有“清空 ACP 会话”和“压缩 ACP 会话”按钮：前者关闭并删除共享的 `dsh-pet` 会话，后者识别当前 CLI 并发送压缩指令（不支持的 CLI 会返回原因）。ACP 宠物切换时不会自动清空，只提示可能串味，由用户决定是否清空。
 
 ## 设置界面
 
@@ -54,8 +58,8 @@ DSH 设置里的 **dsh-pet-see-live** 分区包含：
   - 风格 / 篇幅（留空使用默认：“自然随意地用短短一句说说你的想法，可以吐槽、夸奖或贬损。”）；
   - 启用看图发图（默认全部关闭；ACP 宠物同一时间只能启用一只，其他 ACP 开关置灰；`display=none` 的宠物会显示提示并在运行时跳过，开关仍可关闭）。
   - 提示：人设 + 风格/篇幅 + 时间线合计不要超过 2000 字，否则 dsh-pet 会拒绝这条看图消息。
-- **pet 会话记忆超限自动重置**：开 / 关，以及阈值（64k / 128k / 200k / 256k / 300k tokens）。
-- **清空 ACP 会话**：在阈值旁边，点击后关闭并删除共享的 `dsh-pet` 会话；只影响 ACP，不影响 API 宠物。
+- **pet 会话记忆超限处理（ACP 会话专属，默认收起）**：点击标题展开；包含开 / 关、上限阈值（64k / 128k / 200k / 256k / 300k tokens）、到达上限时的动作（删除会话 / 压缩会话）。
+- **清空 ACP 会话 / 压缩 ACP 会话**：在阈值旁边，分别关闭并删除共享的 `dsh-pet` 会话，或向它发送对应压缩指令；只影响 ACP，不影响 API 宠物。栏内同时列出未识别/不支持压缩的 CLI。
 - **保存**：一个按钮保存整个分区（宠物开关、风格、听音、暂停、重置阈值）。
 
 配置落在 `~/.dsh/pet-see-live.json`：
@@ -65,6 +69,7 @@ DSH 设置里的 **dsh-pet-see-live** 分区包含：
   "listenEnabled": false,
   "pauseOnFocus": true,
   "sessionResetEnabled": false,
+  "sessionResetAction": "delete",
   "sessionResetThreshold": 200000,
   "pets": {
     "main": { "enabled": false, "commentStyle": "" }

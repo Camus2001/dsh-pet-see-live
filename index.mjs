@@ -39,8 +39,26 @@ const API_PREFIX = '/api/pet-see-live';
 // 会话重置：每次发图前读一次 dsh-ntr 的 ACP 会话用量，超过阈值就关闭并重建。
 // 阈值是 ACP 上下文 token（session/chat-list 的 usage.used），不是 pet 的 memory.json 条数。
 const DEFAULT_SESSION_RESET_THRESHOLD = 200_000;
+const DEFAULT_SESSION_RESET_ACTION = 'delete';  // 'delete' = 清空会话，'compact' = 发送压缩指令
 const SESSION_RESET_MIN_GAP_MS = 60_000;        // 两次重置之间至少隔一分钟，防抖
 const SESSION_RESET_FAIL_COOLDOWN_MS = 300_000; // RPC 失败后 5 分钟内不再试，避免刷日志
+const SESSION_COMPACT_WAIT_MS = 180_000;        // 压缩指令发出后最多等 3 分钟看上下文是否回落
+const SESSION_COMPACT_RETRY_MS = 180_000;       // 压缩失败/超时后的重试冷却
+const SESSION_COMPACT_GRACE_MS = 60_000;        // 观察到压缩 turn 结束后，再给 usage 刷新留 60 秒
+// 内置兜底映射：agentId → 压缩斜杠命令（不带 /）。优先使用 agent 自己通过 ACP 声明的 availableCommands。
+const ACP_COMPACT_COMMAND_BY_AGENT = {
+  codebuddy: 'compact',
+  claude: 'compact',
+  'claude-code': 'compact',
+  'claude-code-acp': 'compact',
+  codex: 'compact',
+  'codex-acp': 'compact',
+  opencode: 'compact',
+  gemini: 'compress',
+  'gemini-cli': 'compress',
+  qwen: 'compress',
+  'qwen-code': 'compress',
+};
 const ACP_AUTH_TTL_MS = 10 * 60_000;            // /connect 拿到的 cookie 复用 10 分钟
 // CodeBuddy 把每个会话的 transcript 落在 ~/.codebuddy/projects/<project>/<sessionId>.jsonl。
 // 只关闭 ACP 会话时 CodeBuddy 会在下一次 prompt 里重新加载这份 transcript，上下文并不会清空；
@@ -242,6 +260,7 @@ function readPetSeeConfig() {
     listenEnabled: raw.listenEnabled === true,
     pauseOnFocus: raw.pauseOnFocus !== false,   // 默认开启
     sessionResetEnabled: raw.sessionResetEnabled === true,
+    sessionResetAction: raw.sessionResetAction === 'compact' ? 'compact' : DEFAULT_SESSION_RESET_ACTION,
     sessionResetThreshold: Number.isFinite(threshold)
       ? Math.min(2_000_000, Math.max(4096, Math.round(threshold)))
       : DEFAULT_SESSION_RESET_THRESHOLD,
@@ -467,6 +486,11 @@ async function handleSettingsRequest(req, res, focus, host, peer) {
         if (Number.isFinite(n) && n >= 4096 && n <= 2_000_000) patch.sessionResetThreshold = Math.round(n);
         else bad = true;
       }
+      if (Object.hasOwn(body, 'sessionResetAction')) {
+        if (body.sessionResetAction === 'delete' || body.sessionResetAction === 'compact') {
+          patch.sessionResetAction = body.sessionResetAction;
+        } else bad = true;
+      }
       if (Object.hasOwn(body, 'pets')) {
         const pets = normalizePetsPatch(body.pets);
         if (pets === null) bad = true;
@@ -487,6 +511,16 @@ async function handleSettingsRequest(req, res, focus, host, peer) {
       if (!host?.clearAcp) { send(500, { ok: false, reason: 'acp-unavailable' }); return; }
       try {
         const r = await host.clearAcp();
+        send(200, { ok: true, ...r });
+      } catch (e) {
+        send(500, { ok: false, reason: e.message });
+      }
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === `${API_PREFIX}/compact-acp`) {
+      if (!host?.compactAcp) { send(500, { ok: false, reason: 'acp-unavailable' }); return; }
+      try {
+        const r = await host.compactAcp();
         send(200, { ok: true, ...r });
       } catch (e) {
         send(500, { ok: false, reason: e.message });
@@ -649,7 +683,7 @@ export async function apply(ctx) {
     return () => {};
   }
   const { pace, fps, p, tuning } = seeNowSettings();
-  const { listenEnabled, pauseOnFocus, sessionResetEnabled, sessionResetThreshold } = readPetSeeConfig();
+  const { listenEnabled, pauseOnFocus, sessionResetEnabled, sessionResetAction, sessionResetThreshold } = readPetSeeConfig();
   const quality = DEFAULT_QUALITY;
   const [width, height] = SIZES[quality];
   const wakeGapMs = p.wakeGapSec * 1000;   // see-now 自己的"多久叫醒一次"
@@ -657,7 +691,7 @@ export async function apply(ctx) {
   log(
     `apply: pace=${pace} fps=${fps} ${width}x${height} quality=${quality}`
       + ` listen=${listenEnabled && createListener ? 'on' : 'off'} pauseOnFocus=${pauseOnFocus}`
-      + ` reset=${sessionResetEnabled ? `${sessionResetThreshold}` : 'off'}`
+      + ` reset=${sessionResetEnabled ? `${sessionResetThreshold}(${sessionResetAction})` : 'off'}`
       + ` wakeGap=${wakeGapMs}ms`
       + ` tier=${tuning ? `${tuning.tierStyle}/${tuning.tierMode}/${tuning.tierCurve}` : 'defaults'}`
       + ` ffmpeg=${ffmpegPath}`,
@@ -677,6 +711,7 @@ export async function apply(ctx) {
       return petCatalog;
     },
     clearAcp: async () => clearAcpSession(),
+    compactAcp: async () => compactAcpSession(),
     getConnection: () => connection,
   };
   installSettingsApi(ctx, focus, (ws) => { webServer = ws; }, (c) => { connection = c; }, settingsHost);
@@ -828,6 +863,11 @@ export async function apply(ctx) {
   let lastResetAt = 0;
   let resetRetryAt = 0;
   let lastUsageWarnAt = 0;
+  let lastCompactAt = 0;
+  let compactRetryAt = 0;
+  let compactAwaiting = false;
+  let firstReplyAfterCompact = false;
+  let compactMeta = { command: '', agentId: '', modelId: '', sessionId: '', used: 0, idleSince: 0 };
   let lastUnavailableWarnAt = 0;
 
   function acpBase() {
@@ -964,14 +1004,67 @@ export async function apply(ctx) {
     return { closed: rows.length, transcripts: deleted };
   }
 
+  /** 从 session/chat-list 的行里取出有效会话。 */
+  function acpRowsOf(list) {
+    return (Array.isArray(list?.sessions) ? list.sessions : [])
+      .filter((s) => s && typeof s.sessionId === 'string');
+  }
+
+  /** 所有会话里的最大上下文用量。 */
+  function acpUsedOf(rows) {
+    return rows.reduce((max, s) => Math.max(max, Number(s.usage?.used) || 0), 0);
+  }
+
+  /** 内置映射兜底：agentId（含带后缀的变体）→ 压缩命令（不带 /）。 */
+  function compactCommandByAgent(agentId) {
+    const id = String(agentId || '').toLowerCase();
+    if (!id) return null;
+    if (ACP_COMPACT_COMMAND_BY_AGENT[id]) return ACP_COMPACT_COMMAND_BY_AGENT[id];
+    for (const [key, cmd] of Object.entries(ACP_COMPACT_COMMAND_BY_AGENT)) {
+      if (id === key || id.startsWith(key + '-') || id.startsWith(key + '_')) return cmd;
+    }
+    return null;
+  }
+
+  /** agent 自己通过 ACP 声明的可用命令里找压缩命令（不带 /）。 */
+  function declaredCompactCommand(row) {
+    const cmds = Array.isArray(row?.availableCommands) ? row.availableCommands : [];
+    const entries = cmds.map((c) => {
+      if (typeof c === 'string') return { name: c, description: '' };
+      if (c && typeof c === 'object') {
+        const name = typeof c.name === 'string' ? c.name : (typeof c.command === 'string' ? c.command : '');
+        const description = typeof c.description === 'string' ? c.description : '';
+        return { name, description };
+      }
+      return { name: '', description: '' };
+    }).filter((e) => e.name !== '');
+    const clean = (name) => String(name).toLowerCase().replace(/^\//, '');
+    for (const want of ['compact', 'compress', 'summarize']) {
+      const hit = entries.find((e) => {
+        const n = clean(e.name);
+        return n === want || n.startsWith(want + '-') || n.startsWith(want + '_');
+      });
+      if (hit) return clean(hit.name);
+    }
+    // 不按描述模糊匹配：例如 /context 的描述可能提到 context summary，误判会把非压缩命令发出去。
+    return null;
+  }
+
+  /** 识别 ACP 会话的压缩指令：agent 已声明 availableCommands 时以它为准；未声明才按 agentId 兜底。 */
+  function resolveCompactCommand(row) {
+    if (Array.isArray(row?.availableCommands)) return declaredCompactCommand(row);
+    return compactCommandByAgent(row?.agentId);
+  }
+
   /**
-   * 发图前检查一次：ACP 会话上下文超过阈值就关闭它。
-   * 只在当前没有 turn 在跑时动手；失败只记日志，不阻塞本次发图。
-   * @returns {Promise<boolean>} 是否真的重置了
+   * 发图前检查一次 ACP 会话上限：
+   * - 超过阈值时按设置执行 delete（关闭 + 删 transcript）或 compact（发送压缩指令）；
+   * - 压缩指令发出后暂停喂图，等上下文回落或超时，避免并发 prompt 冲突；
+   * - 不支持压缩的 CLI 只记日志并跳过，不自动删除会话。
+   * @returns {Promise<false|'wait'|'reset'|'compacted'>}
    */
   async function maybeResetSession(signal) {
     const cfg = readPetSeeConfig();
-    if (!cfg.sessionResetEnabled) return false;
     if (!connection) {
       if (Date.now() - lastUnavailableWarnAt > 600_000) {
         lastUnavailableWarnAt = Date.now();
@@ -981,7 +1074,8 @@ export async function apply(ctx) {
     }
     if (!webServer?.port) return false;
     const now = Date.now();
-    if (now < resetRetryAt || now - lastResetAt < SESSION_RESET_MIN_GAP_MS) return false;
+    if (!compactAwaiting && !cfg.sessionResetEnabled) return false;
+    if (!compactAwaiting && (now < resetRetryAt || now - lastResetAt < SESSION_RESET_MIN_GAP_MS)) return false;
 
     let list;
     try {
@@ -990,12 +1084,55 @@ export async function apply(ctx) {
       if (e?.name === 'AbortError') return false;
       resetRetryAt = Date.now() + SESSION_RESET_FAIL_COOLDOWN_MS;
       log(`session reset: chat-list failed (${e.message})`);
+      return compactAwaiting ? 'wait' : false;
+    }
+    const rows = acpRowsOf(list);
+    if (rows.length === 0) {
+      if (compactAwaiting) { compactAwaiting = false; log('session compact: session ended while waiting'); }
       return false;
     }
-    const rows = (Array.isArray(list?.sessions) ? list.sessions : [])
-      .filter((s) => s && typeof s.sessionId === 'string');
-    if (rows.length === 0) return false;   // 还没有 ACP 会话，下一次请求自然会新建
-    const used = rows.reduce((max, s) => Math.max(max, Number(s.usage?.used) || 0), 0);
+    const used = acpUsedOf(rows);
+    const running = rows.some((s) => s.running === true);
+
+    // 压缩在途：等压缩 turn 结束、且目标会话的用量回落；期间跳过发图，避免与压缩 prompt 并发。
+    if (compactAwaiting) {
+      const elapsed = now - lastCompactAt;
+      const baseUsed = Number(compactMeta.used) || 0;
+      const targetRow = compactMeta.sessionId
+        ? rows.find((s) => s.sessionId === compactMeta.sessionId)
+        : undefined;
+      if (!targetRow && compactMeta.sessionId) {
+        compactAwaiting = false;
+        log(`session compact: target session ended while waiting session=${compactMeta.sessionId} agent=${compactMeta.agentId || '?'} model=${compactMeta.modelId || '?'}`);
+        return false;
+      }
+      const targetUsed = targetRow ? (Number(targetRow.usage?.used) || 0) : 0;
+      if (!running) {
+        if (targetUsed > 0 && baseUsed > 0 && targetUsed < baseUsed) {
+          compactAwaiting = false;
+          firstReplyAfterCompact = true;
+          log(`session compact: completed used=${targetUsed} before=${baseUsed} threshold=${cfg.sessionResetThreshold} agent=${compactMeta.agentId || '?'} model=${compactMeta.modelId || '?'} cmd=/${compactMeta.command || '?'}`);
+          return false;
+        }
+        // 压缩 turn 已结束：从第一次观察到空闲开始计时，给 usage 刷新留足时间。
+        if (!compactMeta.idleSince) compactMeta.idleSince = now;
+        if (now - compactMeta.idleSince >= SESSION_COMPACT_GRACE_MS) {
+          compactAwaiting = false;
+          firstReplyAfterCompact = true;
+          compactRetryAt = now + SESSION_COMPACT_RETRY_MS;
+          log(`session compact: no reduction after compact agent=${compactMeta.agentId || '?'} model=${compactMeta.modelId || '?'} used=${targetUsed} before=${baseUsed} threshold=${cfg.sessionResetThreshold}`);
+          return false;
+        }
+      }
+      if (elapsed >= SESSION_COMPACT_WAIT_MS) {
+        compactAwaiting = false;
+        compactRetryAt = now + SESSION_COMPACT_RETRY_MS;
+        log(`session compact: timeout waiting for compaction agent=${compactMeta.agentId || '?'} model=${compactMeta.modelId || '?'} used=${targetUsed} running=${running}`);
+        return 'wait';
+      }
+      return 'wait';
+    }
+
     if (used <= 0) {
       if (Date.now() - lastUsageWarnAt > 600_000) {
         lastUsageWarnAt = Date.now();
@@ -1004,10 +1141,42 @@ export async function apply(ctx) {
       return false;
     }
     if (used < cfg.sessionResetThreshold) return false;
-    if (rows.some((s) => s.running === true)) {
+    if (running) {
       resetRetryAt = Date.now() + 30_000;   // 等这一轮结束再试
       log(`session reset: skipped (turn running) used=${used} threshold=${cfg.sessionResetThreshold}`);
       return false;
+    }
+
+    if (cfg.sessionResetAction === 'compact') {
+      if (now < compactRetryAt) return false;
+      const sorted = rows.slice().sort((a, b) => (Number(b.usage?.used) || 0) - (Number(a.usage?.used) || 0));
+      const target = sorted.find((s) => (Number(s.usage?.used) || 0) >= cfg.sessionResetThreshold) || sorted[0];
+      const command = resolveCompactCommand(target);
+      if (!command) {
+        compactRetryAt = now + SESSION_COMPACT_RETRY_MS;
+        log(`session compact: unsupported cli agent=${target.agentId || '?'} model=${target.modelId || '?'} used=${used} threshold=${cfg.sessionResetThreshold}`);
+        return false;
+      }
+      try {
+        await acpRpc('session/prompt', { sessionId: target.sessionId, text: `/${command}` }, signal);
+      } catch (e) {
+        if (e?.name === 'AbortError') return false;
+        resetRetryAt = now + SESSION_RESET_FAIL_COOLDOWN_MS;
+        log(`session compact: prompt failed (${e.message})`);
+        return false;
+      }
+      lastCompactAt = Date.now();
+      compactAwaiting = true;
+      compactMeta = {
+        command,
+        agentId: target.agentId || '',
+        modelId: target.modelId || '',
+        sessionId: target.sessionId,
+        used: Number(target.usage?.used) || 0,
+        idleSince: 0,
+      };
+      log(`session compact: sent /${command} agent=${target.agentId || '?'} model=${target.modelId || '?'} used=${compactMeta.used} threshold=${cfg.sessionResetThreshold}`);
+      return 'compacted';
     }
 
     const targets = rows.filter((s) => (Number(s.usage?.used) || 0) >= cfg.sessionResetThreshold);
@@ -1021,7 +1190,35 @@ export async function apply(ctx) {
     }
     lastResetAt = Date.now();
     log(`session reset: used=${used} threshold=${cfg.sessionResetThreshold} closed=${targets.length}`);
-    return true;
+    return 'reset';
+  }
+
+  /** 手动压缩：识别当前 ACP 会话的 agent/model，发送对应压缩命令（跳过阈值与开关）。 */
+  async function compactAcpSession() {
+    if (!connection || !webServer?.port) throw new Error('ACP 接口不可用');
+    if (inflight) throw new Error('正在发送点评，请稍后再试');
+    if (compactAwaiting) throw new Error('ACP 会话正在压缩中，请稍后再试');
+    const list = await acpRpc('session/chat-list', { dshSessionId: 'dsh-pet' });
+    const rows = acpRowsOf(list);
+    if (rows.length === 0) throw new Error('当前没有可压缩的 ACP 会话');
+    if (rows.some((s) => s.running === true)) throw new Error('ACP 会话正在生成中，请稍后再试');
+    const target = rows.slice().sort((a, b) => (Number(b.usage?.used) || 0) - (Number(a.usage?.used) || 0))[0];
+    const command = resolveCompactCommand(target);
+    if (!command) throw new Error(`当前 CLI 不支持自动压缩（agent=${target.agentId || 'unknown'}，model=${target.modelId || 'unknown'}）`);
+    const used = Number(target.usage?.used) || 0;
+    await acpRpc('session/prompt', { sessionId: target.sessionId, text: `/${command}` });
+    lastCompactAt = Date.now();
+    compactAwaiting = true;
+    compactMeta = {
+      command,
+      agentId: target.agentId || '',
+      modelId: target.modelId || '',
+      sessionId: target.sessionId,
+      used,
+      idleSince: 0,
+    };
+    log(`session compact: manual sent /${command} agent=${target.agentId || '?'} model=${target.modelId || '?'} used=${used}`);
+    return { compacted: 1, command: `/${command}`, agentId: target.agentId || '', modelId: target.modelId || '', used };
   }
 
   /** 手动清空：不看阈值/开关，直接关闭当前 dsh-pet 会话并删除 transcript。 */
@@ -1095,14 +1292,22 @@ export async function apply(ctx) {
     drainAbort = ac;
     try {
       const acpTarget = targets.find((t) => t.provider === 'acp');
-      let didReset = false;
+      let sessionAction = '';
       if (acpTarget) {
         // 只有存在启用的 ACP 宠物时才需要检查共享会话。
-        await maybeResetSession(ac.signal).then((v) => { didReset = v; }).catch((e) => {
+        await maybeResetSession(ac.signal).then((v) => { sessionAction = typeof v === 'string' ? v : ''; }).catch((e) => {
           if (e?.name !== 'AbortError') log(`session reset ERR: ${e.message}`);
         });
       }
       if (ac.signal.aborted || !canRun()) return;
+      if (sessionAction === 'wait' || sessionAction === 'compacted') {
+        // 压缩指令已发出或仍在压缩：本轮不发图，避免与压缩 turn 并发。
+        log(`drain skipped: ACP session ${sessionAction === 'compacted' ? 'compaction sent' : 'compacting'}`);
+        return;
+      }
+      // 刚重置或刚压缩完的第一轮回复可能为空/只发工具调用，允许重试一次。
+      const retryFirstReply = sessionAction === 'reset' || firstReplyAfterCompact;
+      if (firstReplyAfterCompact) firstReplyAfterCompact = false;
 
       let anyOk = false;
       for (const target of targets) {
@@ -1111,11 +1316,11 @@ export async function apply(ctx) {
           let result = await postImage(petBase, sheet, ac.signal, ffmpegPath, target);
           // 刚重置出来的新 CodeBuddy 会话第一轮可能只发工具调用、没有正文（pet 回“模型未返回文本”）。
           // 这一轮之后工具结果已经进历史，重发一次通常就能正常出短评。
-          if (didReset && target.provider === 'acp' && !result.skipped) {
+          if (retryFirstReply && target.provider === 'acp' && !result.skipped) {
             let parsed;
             try { parsed = JSON.parse(result.body); } catch { /* 非 JSON 不重试 */ }
             if (parsed && parsed.ok === false && String(parsed.message || '').includes('模型未返回文本')) {
-              log(`pet=${target.id} session reset: first reply empty, retry once`);
+              log(`pet=${target.id} session ${sessionAction === 'reset' ? 'reset' : 'compact'}: first reply empty, retry once`);
               await new Promise((resolve) => setTimeout(resolve, 1200));
               if (ac.signal.aborted || !canRun()) break;
               result = await postImage(petBase, sheet, ac.signal, ffmpegPath, target);
